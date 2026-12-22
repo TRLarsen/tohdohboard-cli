@@ -48,7 +48,7 @@
 //! * [`resolve`]: turning an id prefix into exactly one task.
 //! * [`archive`]: the `tohdoh archive` command group.
 //! * this module: the [`clap`] command-line definition and the command
-//!   implementations, all in [`main`].
+//!   implementations, all in [`run`].
 
 #![warn(missing_docs)]
 
@@ -63,7 +63,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use models::{Task, now, position_of, short_time};
 use resolve::resolve_prefix;
-use storage::Storage;
+use storage::{BoardChanged, Storage};
 use uuid::Uuid;
 use comfy_table::{Table, Color, Cell, Attribute};
 
@@ -84,7 +84,7 @@ struct Cli {
 ///
 /// Each variant doubles as the `--help` text of its subcommand: the first line
 /// is the summary, the rest appears in `tohdoh <command> --help`.
-#[derive(Subcommand)]
+#[derive(Subcommand, Clone)]
 enum Commands {
     /// Add a task
     ///
@@ -178,8 +178,40 @@ enum Commands {
     },
 }
 
-/// Entry point: parses the command line, loads the board, runs one command and
-/// saves the board if the command changed it.
+/// How often a command is tried when the board keeps changing while it runs.
+const MAX_ATTEMPTS: usize = 10;
+
+/// Entry point: parses the command line and runs the command.
+///
+/// # Errors
+///
+/// Returns the command's error (printed by the runtime, exit code 1).
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    run_with_retries(&Storage::new()?, &cli.command)
+}
+
+/// Runs the command, starting over with the latest board if it changed before
+/// the command could save.
+///
+/// Repeating the whole command is safe because a refused save writes nothing,
+/// and it means ids and names are checked against the latest board.
+///
+/// # Errors
+///
+/// See [`run`]. Fails with [`BoardChanged`] if the last attempt is refused too.
+fn run_with_retries(storage: &Storage, command: &Commands) -> Result<()> {
+    for _ in 1..MAX_ATTEMPTS {
+        match run(storage, command.clone()) {
+            Err(e) if e.is::<BoardChanged>() => continue,
+            result => return result,
+        }
+    }
+    run(storage, command.clone())
+}
+
+/// Loads the board, runs one command and saves the board if the command
+/// changed it.
 ///
 /// The board is loaded from [`Storage`] before any command runs (so a first run
 /// in local mode creates the default board file even for `list`). Commands
@@ -187,15 +219,12 @@ enum Commands {
 ///
 /// # Errors
 ///
-/// Returns an error (printed by the runtime, exit code 1) if storage fails or
-/// a command is invalid: unknown context or column id, no task matching the
-/// id prefix, or a duplicate context or column id.
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let storage = Storage::new()?;
+/// Returns an error if storage fails or a command is invalid: unknown context
+/// or column id, no task matching the id prefix, or a duplicate context or column id.
+fn run(storage: &Storage, command: Commands) -> Result<()> {
     let mut data = storage.load()?;
 
-    match cli.command {
+    match command {
         Commands::Add { title, context, status, description } => {
             if !data.contexts.iter().any(|c| c.id == context) {
                 bail!("Context '{}' does not exist.", context);
@@ -323,8 +352,75 @@ fn main() -> Result<()> {
             storage.save(&data)?;
             println!("Column '{}' added successfully.", id);
         }
-        Commands::Archive { command } => archive::run(&storage, &data, command)?,
+        Commands::Archive { command } => archive::run(storage, &data, command)?,
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{self, reply};
+    use serde_json::json;
+
+    /// The server's answer to a load: a board at version `etag` with one task.
+    fn board_reply(etag: &str, task: &str) -> String {
+        let board = json!({
+            "tasks": [{
+                "id": task, "title": task, "status": "todo", "contextId": "work",
+                "createdAt": "", "updatedAt": ""
+            }],
+            "contexts": [{ "id": "work", "name": "Work" }],
+            "columns": [{ "id": "todo", "name": "To Do" }]
+        });
+        reply("200 OK", &format!("ETag: \"{etag}\"\r\n"), &board.to_string())
+    }
+
+    fn add(title: &str) -> Commands {
+        Commands::Add {
+            title: title.into(),
+            context: "work".into(),
+            status: "todo".into(),
+            description: None,
+        }
+    }
+
+    #[test]
+    fn refused_save_is_redone_on_the_latest_board() {
+        let (url, requests) = test_server::start(vec![
+            board_reply("v1", "old"),
+            reply("412 Precondition Failed", "", ""),
+            board_reply("v2", "theirs"),
+            reply("200 OK", "", ""),
+        ]);
+        run_with_retries(&Storage::remote(url), &add("mine")).unwrap();
+
+        let save = requests.iter().nth(3).unwrap();
+        assert!(save.to_lowercase().contains("if-match: \"v2\""), "{save}");
+        assert!(save.contains("theirs") && save.contains("mine"), "{save}");
+        assert!(!save.contains("old"), "{save}");
+    }
+
+    #[test]
+    fn gives_up_when_the_board_keeps_changing() {
+        let replies = (0..MAX_ATTEMPTS)
+            .flat_map(|_| [board_reply("v1", "a"), reply("412 Precondition Failed", "", "")])
+            .collect();
+        let (url, requests) = test_server::start(replies);
+        let err = run_with_retries(&Storage::remote(url), &add("b")).unwrap_err();
+        assert!(err.is::<BoardChanged>());
+        assert_eq!(requests.iter().count(), 2 * MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn other_errors_are_not_retried() {
+        let (url, requests) = test_server::start(vec![
+            board_reply("v1", "a"),
+            reply("500 Internal Server Error", "", ""),
+        ]);
+        let err = run_with_retries(&Storage::remote(url), &add("b")).unwrap_err();
+        assert!(err.to_string().contains("500"), "{err}");
+        assert_eq!(requests.iter().count(), 2);
+    }
 }
