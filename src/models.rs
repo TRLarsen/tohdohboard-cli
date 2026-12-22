@@ -143,6 +143,11 @@ pub struct TohdohBoardData {
     pub contexts: Vec<Context>,
     /// All columns (statuses).
     pub columns: Vec<Column>,
+    /// The server's version of the board this copy was loaded from (its `ETag`),
+    /// so that saving can detect changes made since. Not part of the document;
+    /// `None` in local mode and with servers that don't send versions.
+    #[serde(skip)]
+    pub etag: Option<String>,
     /// Top-level fields this version does not know about, kept verbatim.
     #[serde(flatten)]
     pub extra: Map<String, Value>,

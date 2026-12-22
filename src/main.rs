@@ -56,6 +56,8 @@ mod archive;
 mod models;
 mod resolve;
 mod storage;
+#[cfg(test)]
+mod test_server;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
