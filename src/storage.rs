@@ -14,12 +14,16 @@
 //!   directory is created on demand. All writes are atomic (temp file + rename).
 //!
 //! Every command loads the whole document and, if it changed anything, saves
-//! the whole document back; there is no locking or merging, so the last writer
-//! wins.
+//! the whole document back. In remote mode the server refuses the save if the
+//! board has changed since it was loaded ([`BoardChanged`]). Local mode has no
+//! such check, and neither do servers that don't send versions: there the last
+//! writer wins.
 
 use crate::models::{ArchiveData, ArchivedTask, Column, Context, TohdohBoardData, now};
 use anyhow::{Context as AnyhowContext, Result, bail};
 use chrono::DateTime;
+use reqwest::StatusCode;
+use reqwest::header::{ETAG, IF_MATCH};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashSet;
@@ -27,6 +31,12 @@ use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+/// The save was refused because the board has changed since it was loaded.
+/// Nothing was written.
+#[derive(Debug, thiserror::Error)]
+#[error("The board was changed elsewhere in the meantime, so nothing was saved. Please try again.")]
+pub struct BoardChanged;
 
 /// Handle to wherever the board document is stored.
 pub struct Storage {
@@ -75,6 +85,7 @@ fn default_board() -> TohdohBoardData {
         tasks: vec![],
         contexts: vec![ctx("work", "Work", 0), ctx("school", "School", 1), ctx("projects", "Projects", 2)],
         columns: vec![col("todo", "To Do", 0), col("doing", "Doing", 1), col("done", "Done", 2)],
+        etag: None,
         extra: Default::default(),
     }
 }
@@ -127,11 +138,16 @@ impl Storage {
     /// cannot be created.
     pub fn new() -> Result<Self> {
         if let Ok(url) = env::var("TOHDOH_URL") {
-            return Ok(Self { backend: Backend::Remote(url) });
+            return Ok(Self::remote(url));
         }
 
         let home_dir = dirs::home_dir().context("Could not find home directory")?;
         Self::local(home_dir.join(".tohdohboard"))
+    }
+
+    /// Remote-mode storage for the server's `/api/data` URL.
+    pub(crate) fn remote(url: String) -> Self {
+        Self { backend: Backend::Remote(url) }
     }
 
     /// Local-mode storage in `dir`, which is created if missing.
@@ -154,7 +170,12 @@ impl Storage {
     /// unparseable JSON, or (local mode) I/O errors.
     pub fn load(&self) -> Result<TohdohBoardData> {
         match &self.backend {
-            Backend::Remote(url) => get_json(url, "board"),
+            Backend::Remote(url) => {
+                let resp = get(url, "board")?;
+                let etag = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
+                let data: TohdohBoardData = parse_json(resp, "board")?;
+                Ok(TohdohBoardData { etag, ..data })
+            }
             Backend::Local(dir) => {
                 let path = dir.join("data.json");
                 match read_json(&path)? {
@@ -172,21 +193,26 @@ impl Storage {
     /// Writes the whole board document, replacing what was there.
     ///
     /// In remote mode this is a blocking `PUT` of the JSON document to
-    /// `TOHDOH_URL`. In local mode the data file is replaced atomically with
+    /// `TOHDOH_URL`, on the condition that the board there is still the version
+    /// `data` was loaded from. In local mode the data file is replaced atomically with
     /// pretty-printed JSON.
     ///
     /// # Errors
     ///
-    /// Fails on network errors, a non-success HTTP status, or (local mode)
+    /// Fails with [`BoardChanged`] if the board has changed since it was loaded.
+    /// Also fails on network errors, any other non-success HTTP status, or (local mode)
     /// serialization and I/O errors.
     pub fn save(&self, data: &TohdohBoardData) -> Result<()> {
         match &self.backend {
             Backend::Remote(url) => {
-                let resp = reqwest::blocking::Client::new()
-                    .put(url)
-                    .json(data)
-                    .send()
-                    .context("Failed to save data to remote server")?;
+                let mut request = reqwest::blocking::Client::new().put(url).json(data);
+                if let Some(etag) = &data.etag {
+                    request = request.header(IF_MATCH, etag);
+                }
+                let resp = request.send().context("Failed to save data to remote server")?;
+                if resp.status() == StatusCode::PRECONDITION_FAILED {
+                    return Err(BoardChanged.into());
+                }
                 check_status(&resp)
             }
             Backend::Local(dir) => write_json_atomic(&dir.join("data.json"), data),
@@ -203,7 +229,7 @@ impl Storage {
     pub fn archive_list(&self) -> Result<Vec<ArchivedTask>> {
         match &self.backend {
             Backend::Remote(url) => {
-                let archive: ArchiveData = get_json(&sibling_url(url, "archive")?, "archive")?;
+                let archive: ArchiveData = parse_json(get(&sibling_url(url, "archive")?, "archive")?, "archive")?;
                 Ok(archive.tasks)
             }
             Backend::Local(dir) => {
@@ -295,11 +321,16 @@ fn check_status(resp: &reqwest::blocking::Response) -> Result<()> {
     Ok(())
 }
 
-/// Blocking `GET` of `url`, parsed as JSON. `what` names the document in errors.
-fn get_json<T: DeserializeOwned>(url: &str, what: &str) -> Result<T> {
+/// Blocking `GET` of `url`. `what` names the document in errors.
+fn get(url: &str, what: &str) -> Result<reqwest::blocking::Response> {
     let resp = reqwest::blocking::get(url)
         .with_context(|| format!("Failed to fetch {what} from remote server"))?;
     check_status(&resp)?;
+    Ok(resp)
+}
+
+/// Parses a response body as JSON. `what` names the document in errors.
+fn parse_json<T: DeserializeOwned>(resp: reqwest::blocking::Response, what: &str) -> Result<T> {
     resp.json()
         .with_context(|| format!("Failed to parse {what} JSON from remote server"))
 }
@@ -324,6 +355,7 @@ fn post_ids(url: &str, ids: &[String], key: &str) -> Result<usize> {
 mod tests {
     use super::*;
     use crate::models::Task;
+    use crate::test_server::{self, reply};
     use uuid::Uuid;
 
     /// A fresh empty directory under the system temp dir.
@@ -351,6 +383,33 @@ mod tests {
         assert_eq!(sibling_url("http://h:3001/api/data", "archive").unwrap(), "http://h:3001/api/archive");
         assert_eq!(sibling_url("http://h/api/data/", "archive/restore").unwrap(), "http://h/api/archive/restore");
         assert!(sibling_url("http://h/board", "archive").is_err());
+    }
+
+    #[test]
+    fn save_sends_the_loaded_version_and_reports_a_conflict() {
+        let board = serde_json::to_string(&default_board()).unwrap();
+        let (url, requests) = test_server::start(vec![
+            reply("200 OK", "ETag: \"v1\"\r\n", &board),
+            reply("412 Precondition Failed", "", ""),
+        ]);
+        let st = Storage::remote(url);
+        let data = st.load().unwrap();
+        assert!(st.save(&data).unwrap_err().is::<BoardChanged>());
+
+        let save = requests.iter().nth(1).unwrap();
+        assert!(save.starts_with("PUT /api/data"), "{save}");
+        assert!(save.to_lowercase().contains("\r\nif-match: \"v1\"\r\n"), "{save}");
+        assert!(!save.contains("etag"), "the version must not end up in the document: {save}");
+    }
+
+    #[test]
+    fn without_a_version_the_save_is_unconditional() {
+        let board = serde_json::to_string(&default_board()).unwrap();
+        let (url, requests) = test_server::start(vec![reply("200 OK", "", &board), reply("200 OK", "", "")]);
+        let st = Storage::remote(url);
+        st.save(&st.load().unwrap()).unwrap();
+        let save = requests.iter().nth(1).unwrap();
+        assert!(!save.to_lowercase().contains("if-match"), "{save}");
     }
 
     #[test]

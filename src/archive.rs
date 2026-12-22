@@ -15,7 +15,7 @@ use comfy_table::{Attribute, Cell, Color, Table};
 use std::collections::HashSet;
 
 /// Subcommands of `tohdoh archive`.
-#[derive(Subcommand)]
+#[derive(Subcommand, Clone)]
 pub enum ArchiveCommand {
     /// List archived tasks, newest archived first
     List,
